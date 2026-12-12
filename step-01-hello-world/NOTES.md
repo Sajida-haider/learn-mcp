@@ -49,10 +49,12 @@ Live URL: https://learn-mcp-step-01.sajidahaider889.workers.dev/mcp
 
 ## Practice Questions
 
-Practice: <write your 15 answers here before opening Answers in README.md>
+Practice: 1 B, 2 D, 3 A, 4 C, 5 A, 6 C, 7 B, 8 D, 9 B, 10 C, 11 D, 12 C, 13 A, 14 A, 15 D.
 
 ## Reflection
 
-- What I learned: <write in your own words>
-- What was hard and how I got past it: <write in your own words>
-- What I will learn next on your own: <write in your own words>
+- **What I learned:** I learned how to build and deploy a remote MCP server using Cloudflare Workers. I learned how to create tools like `greet` and `get_time`, and connect my server with Claude and ChatGPT.
+
+- **What was hard and how I got past it:** Understanding how the MCP server works and how to connect it with Claude and ChatGPT was a little difficult. I followed the steps, tested the tools and checked the results to understand everything.
+
+- **What I will learn next on my own:** I will learn more about MCP tools, resources, prompts and how to build more useful AI applications.
