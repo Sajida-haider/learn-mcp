@@ -93,21 +93,21 @@ MCP prompts remain in the spec, but few hosts expose them consistently and users
 | `note://{id}` | Resource + Template | Read-only account record with a stable URI that reps can explicitly attach to a chat. | Keep as resource (add tenant auth check in Step 4). |
 | `summarize_notes` | Prompt | Ready-made summary workflow triggered by a manager with an optional `tag`. | Candidate to move to a `skill://` skill in Step 10 so the model can invoke the summary workflow automatically. |
 
-## Client Verification & Screenshots
-
-- **Claude (`claude.png`, `claudemcp_03.png`):** Connected `https://learn-mcp-step-03.sajidahaider889.workers.dev/mcp` as `Sajidahaiderstep03 MCP` (`claudemcp_03.png`, showing read-only tools `get_note`, `list_notes` and write/delete tools `create_note`, `delete_note`). Tested creating a follow-up note for Karachi Traders (`note_e2f6821540c7`, `claude.png`).
-- **ChatGPT (`chatgpt.png`, `chatgptmcp_03.png`):** Connected in Developer Mode as `hacka_step03` (`chatgptmcp_03.png`, Permission: `Allow low-risk`). Tested saving a follow-up note (`note_baf13919ac79`, `chatgpt.png`). ChatGPT today surfaces the connector's tools (`create_note`, `list_notes`, `get_note`, `delete_note`) directly in chat rather than a separate resources/prompts picker UI, so keeping tools alongside resources and prompts ensures the notes stay accessible in ChatGPT.
-- **MCP Inspector (`Mcp_inspector.png`):** Connected to `learn-mcp-step-03` (`https://learn-mcp-step-03.sajidahaider889.workers.dev/mcp`), inspected the `note://{id}` template, and ran `resources/read` on `note://note_baf13919ac79`, returning its full `text/plain` content.
-
 ## How to Test Resources and Prompts in Clients & Inspector
 
 - **claude.ai / Claude Desktop:** Connect your Step 03 `/mcp` URL under **Customize → Connectors**. Look in the chat **+** / attach menu for connector **Resources** (`note://...`) and **Prompts** (`/summarize_notes`). Keep tools enabled as well since client resource/prompt UI varies by surface.
-- **ChatGPT (Custom MCP Server):** Connect your Step 03 `/mcp` URL in Developer Mode. ChatGPT primarily invokes the connector's tools (`list_notes`, `get_note`, `create_note`, `delete_note`) when asked to summarize or read notes.
+- **ChatGPT (Custom MCP Server):** Connect your Step 03 `/mcp` URL in Developer Mode. Record here whether ChatGPT surfaces resources/prompts directly in the UI or routes through the notes tools (`list_notes`, `get_note`) when asked to summarize notes.
 - **MCP Inspector (to test resources and prompts directly):**
   ```bash
   npx @modelcontextprotocol/inspector
   ```
-  Select **Streamable HTTP**, connect to `http://localhost:8787/mcp` (or `https://learn-mcp-step-03.sajidahaider889.workers.dev/mcp`), open the **Resources** tab (`List Resources` → read `note://...`), then open the **Prompts** tab (`List Prompts` → run `summarize_notes` with `tag: "pricing"`).
+  Select **Streamable HTTP**, connect to `http://localhost:8787/mcp` (or your deployed `https://learn-mcp-step-03.<subdomain>.workers.dev/mcp`), open the **Resources** tab (`List Resources` → click a `note://...` item to read it), then open the **Prompts** tab (`List Prompts` → run `summarize_notes` with `tag: "pricing"`).
+
+## Client & Inspector Verification
+
+- **Claude (`claude.png`, `claudemcp_03.png`):** Connected `Sajidahaiderstep03 MCP` (`https://learn-mcp-step-03.sajidahaider889.workers.dev/mcp`) with no sign-in required; Claude categorized `get_note`/`list_notes` as read-only and `create_note`/`delete_note` as write/delete (`claudemcp_03.png`), and created follow-up note `note_e2f6821540c7` for Karachi Traders (`claude.png`).
+- **ChatGPT (`chatgpt.png`, `chatgptmcp_03.png`):** Connected in Developer Mode as `hacka_step03` with `Allow low-risk` permission (`chatgptmcp_03.png`), and saved follow-up note `note_baf13919ac79` for Karachi Traders via `create_note` (`chatgpt.png`). ChatGPT exposes the server's tools directly in chat while resources and prompts are verified via MCP Inspector.
+- **MCP Inspector (`Mcp_inspector.png`):** Connected to `learn-mcp-step-03`, confirmed `Templates (1)` (`note://{id}`), and executed `resources/read` on `note://note_baf13919ac79`, returning the full `text/plain` note (`Account: karchi traders`, `Category: follow_up`, `Hello every one`).
 
 ## Practice Questions
 
