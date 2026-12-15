@@ -1,0 +1,5 @@
+BETTER_AUTH_SECRET=put-a-long-random-value-here
+# Neon connection strings. Copy this file to .dev.vars and fill them in. Never commit .dev.vars.
+DATABASE_URL=postgresql://USER:PASSWORD@HOST/neondb?sslmode=require
+TEST_DATABASE_URL=postgresql://USER:PASSWORD@HOST/neondb?sslmode=require
+PROD_DATABASE_URL=postgresql://USER:PASSWORD@HOST/neondb?sslmode=require
