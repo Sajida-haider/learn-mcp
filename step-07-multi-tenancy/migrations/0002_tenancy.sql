@@ -1,0 +1,1 @@
+create table if not exists "tenants" ("org_id" text not null primary key references "organization" ("id") on delete cascade, "tier" text not null default 'shared' check ("tier" in ('shared', 'enterprise')), "db_binding" text, "created_at" text not null default (datetime('now')), check ("tier" = 'shared' or "db_binding" is not null));

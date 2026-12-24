@@ -1,0 +1,485 @@
+import { env } from "cloudflare:workers";
+import { beforeAll, describe, expect, it } from "vite-plus/test";
+import { Client } from "pg";
+import flatSql from "../../db/migrations/001_flat_sales.sql?raw";
+import nf1Sql from "../../db/migrations/002_first_normal_form.sql?raw";
+import nf2Sql from "../../db/migrations/003_second_normal_form.sql?raw";
+import nf3Sql from "../../db/migrations/004_third_normal_form.sql?raw";
+import connectorRoleSql from "../../db/migrations/005_connector_role.sql?raw";
+import rlsSql from "../../db/migrations/006_row_level_security.sql?raw";
+import settingsSql from "../../db/migrations/007_company_settings.sql?raw";
+import authSql from "../../migrations/0001_better_auth.sql?raw";
+import tenancySql from "../../migrations/0002_tenancy.sql?raw";
+import { acceptInvitation, inviteMember } from "../../src/company.ts";
+import { resolveTenantContext, tenantKey } from "../../src/tenant.ts";
+import { mcpRequest, signUpAndGetToken, type ToolCallResult } from "./helpers.ts";
+
+/**
+ * Cross-tenant suite. Company A is a shared-tier company, company B is an enterprise
+ * company routed through HYPERDRIVE_ENTERPRISE. Every test acts as one company and
+ * tries to reach the other (or to keep access it should have lost). Each attempt must fail.
+ */
+
+type Database = "shared" | "dedicated";
+
+function connectionFor(which: Database): string {
+	return which === "shared"
+		? env.HYPERDRIVE.connectionString
+		: (env as unknown as { HYPERDRIVE_ENTERPRISE: Hyperdrive }).HYPERDRIVE_ENTERPRISE
+				.connectionString;
+}
+
+async function withDb<T>(work: (db: Client) => Promise<T>, which: Database = "shared"): Promise<T> {
+	const db = new Client({ connectionString: connectionFor(which) });
+	db.on("error", () => console.error("Postgres connection error."));
+	await db.connect();
+	try {
+		return await work(db);
+	} finally {
+		await db.end();
+	}
+}
+
+async function seedCompany(
+	orgId: string,
+	names: { customer: string; product: string; extraCustomer?: [number, string] },
+	which: Database = "shared",
+) {
+	await withDb(async (db) => {
+		await db.query("BEGIN");
+		await db.query("SELECT set_config('app.tenant_id', $1, true)", [orgId]);
+		await db.query(
+			`INSERT INTO public.customers (org_id, customer_id, name, email, city)
+			 VALUES ($1, 1, $2, $3, 'Lahore')`,
+			[orgId, names.customer, `${orgId}-1@stockroom.test`],
+		);
+		if (names.extraCustomer) {
+			await db.query(
+				`INSERT INTO public.customers (org_id, customer_id, name, email, city)
+				 VALUES ($1, $2, $3, $4, 'Lahore')`,
+				[orgId, names.extraCustomer[0], names.extraCustomer[1], `${orgId}-x@stockroom.test`],
+			);
+		}
+		await db.query(
+			`INSERT INTO public.categories (org_id, category_id, name) VALUES ($1, 1, 'Food')`,
+			[orgId],
+		);
+		await db.query(
+			`INSERT INTO public.products (org_id, product_id, category_id, name, list_price)
+			 VALUES ($1, 1, 1, $2, 100)`,
+			[orgId, names.product],
+		);
+		await db.query(
+			`INSERT INTO public.orders (org_id, order_id, customer_id, order_date) VALUES ($1, 1, 1, '2026-01-05')`,
+			[orgId],
+		);
+		await db.query(
+			`INSERT INTO public.order_items (org_id, order_id, product_id, quantity, unit_price)
+			 VALUES ($1, 1, 1, 3, 100)`,
+			[orgId],
+		);
+		await db.query("COMMIT");
+	}, which);
+}
+
+async function joinCompany(userId: string, orgId: string, role: string) {
+	await env.AUTH_DB.batch([
+		env.AUTH_DB.prepare(
+			`INSERT INTO member (id, organizationId, userId, role, createdAt) VALUES (?, ?, ?, ?, ?)`,
+		).bind(
+			`mem_${crypto.randomUUID().slice(0, 12)}`,
+			orgId,
+			userId,
+			role,
+			new Date().toISOString(),
+		),
+		env.AUTH_DB.prepare(`UPDATE session SET activeOrganizationId = ? WHERE userId = ?`).bind(
+			orgId,
+			userId,
+		),
+	]);
+}
+
+const call = async (token: string, name: string, args: Record<string, unknown> = {}) =>
+	(await mcpRequest<ToolCallResult>(token, "tools/call", { name, arguments: args })).payload
+		.result!;
+
+const text = (result: ToolCallResult) => result.content.map((c) => c.text ?? "").join(" ");
+
+let alice: Awaited<ReturnType<typeof signUpAndGetToken>>; // admin of A (shared)
+let bob: Awaited<ReturnType<typeof signUpAndGetToken>>; // admin of B (enterprise)
+let carol: Awaited<ReturnType<typeof signUpAndGetToken>>; // member of A
+let dave: Awaited<ReturnType<typeof signUpAndGetToken>>; // member of A, removed in a test
+
+beforeAll(async () => {
+	for (const sql of [authSql, tenancySql]) {
+		for (const statement of sql
+			.split(";")
+			.map((s) => s.trim())
+			.filter(Boolean)) {
+			await env.AUTH_DB.prepare(statement).run();
+		}
+	}
+	const databases: Database[] = ["shared"];
+	if (connectionFor("dedicated") !== connectionFor("shared")) databases.push("dedicated");
+	for (const which of databases) {
+		await withDb(async (db) => {
+			await db.query(
+				"DROP SCHEMA IF EXISTS staging, nf1, nf2 CASCADE; DROP TABLE IF EXISTS public.company_settings, public.order_items, public.orders, public.products, public.categories, public.customers, public.schema_migrations CASCADE",
+			);
+			for (const migration of [flatSql, nf1Sql, nf2Sql, nf3Sql]) {
+				await db.query(migration);
+			}
+			try {
+				await db.query(connectorRoleSql);
+			} catch (error) {
+				// The throwaway test database may already have this role owned by someone else
+				// (42501). Re-apply the grants for the rebuilt tables and keep the role least-privilege.
+				if ((error as { code?: string }).code !== "42501") throw error;
+				await db.query(
+					"REVOKE CREATE ON SCHEMA public, staging, nf1, nf2 FROM learn_mcp_step06_connector",
+				);
+				await db.query(
+					"GRANT USAGE ON SCHEMA public, staging, nf1, nf2 TO learn_mcp_step06_connector",
+				);
+				await db.query(
+					`GRANT SELECT, INSERT, UPDATE, DELETE ON
+					public.customers, public.categories, public.products, public.orders, public.order_items,
+					staging.flat_sales, nf1.order_lines, nf2.orders, nf2.products, nf2.order_items
+				TO learn_mcp_step06_connector`,
+				);
+			}
+			await db.query(rlsSql);
+			await db.query(settingsSql);
+		}, which);
+	}
+
+	const stamp = Date.now();
+	alice = await signUpAndGetToken({
+		name: "Alice",
+		email: `alice-${stamp}@a.test`,
+		password: "correct-horse-battery",
+	});
+	bob = await signUpAndGetToken({
+		name: "Bob",
+		email: `bob-${stamp}@b.test`,
+		password: "correct-horse-battery",
+	});
+	await env.AUTH_DB.prepare(
+		`INSERT INTO tenants (org_id, tier, db_binding) VALUES (?, 'enterprise', 'HYPERDRIVE_ENTERPRISE')`,
+	)
+		.bind(bob.orgId)
+		.run();
+	carol = await signUpAndGetToken(
+		{ name: "Carol", email: `carol-${stamp}@a.test`, password: "correct-horse-battery" },
+		(userId) => joinCompany(userId, alice.orgId, "member"),
+	);
+	dave = await signUpAndGetToken(
+		{ name: "Dave", email: `dave-${stamp}@a.test`, password: "correct-horse-battery" },
+		(userId) => joinCompany(userId, alice.orgId, "member"),
+	);
+
+	await seedCompany(alice.orgId, {
+		customer: "Alpha Traders",
+		product: "Alpha Rice",
+		extraCustomer: [777, "Alpha Only"],
+	});
+	await seedCompany(bob.orgId, { customer: "Beta Mart", product: "Beta Oil" }, "dedicated");
+}, 120_000);
+
+describe("every request is for one company, taken from the token", () => {
+	it("binds each token to the right company and tier", async () => {
+		expect(carol.orgId).toBe(alice.orgId);
+		expect(bob.orgId).not.toBe(alice.orgId);
+		const a = await resolveTenantContext(env.AUTH_DB, alice.userId, alice.orgId);
+		const b = await resolveTenantContext(env.AUTH_DB, bob.userId, bob.orgId);
+		expect(a?.tier).toBe("shared");
+		expect(b?.tier).toBe("enterprise");
+		expect(b?.dbBinding).toBe("HYPERDRIVE_ENTERPRISE");
+	});
+
+	it("no tool accepts a company or user ID as input", async () => {
+		const { payload } = await mcpRequest<{ tools: { name: string; inputSchema: unknown }[] }>(
+			alice.accessToken,
+			"tools/list",
+		);
+		const tools = payload.result!.tools;
+		expect(tools.map((t) => t.name)).toEqual(
+			expect.arrayContaining([
+				"list_orders",
+				"create_order",
+				"list_my_companies",
+				"get_company_settings",
+				"update_company_settings",
+				"invite_member",
+				"remove_member",
+			]),
+		);
+		for (const tool of tools) {
+			expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(
+				/org_?id|organization_?id|company_?id|user_?id|tenant_?id/i,
+			);
+		}
+	});
+
+	it("a user cannot switch to a company they do not belong to", async () => {
+		// A token for Alice that names Bob's company resolves to nothing.
+		expect(await resolveTenantContext(env.AUTH_DB, alice.userId, bob.orgId)).toBeNull();
+		expect(await resolveTenantContext(env.AUTH_DB, bob.userId, alice.orgId)).toBeNull();
+		const mine = await call(alice.accessToken, "list_my_companies");
+		const names = (mine.structuredContent!.companies as { name: string }[]).map((c) => c.name);
+		expect(names.join(" ")).not.toContain("Bob");
+	});
+});
+
+describe("company A cannot reach company B (and the reverse)", () => {
+	it("each company sees only its own order lines, in the shared and the dedicated tier", async () => {
+		const a = await call(alice.accessToken, "list_orders");
+		const b = await call(bob.accessToken, "list_orders");
+		const aRows = a.structuredContent!.rows as { customer: string }[];
+		const bRows = b.structuredContent!.rows as { customer: string }[];
+		expect(aRows.map((r) => r.customer)).toEqual(["Alpha Traders"]);
+		expect(bRows.map((r) => r.customer)).toEqual(["Beta Mart"]);
+	});
+
+	it("guessed customer and product IDs from the other company get the same not-found as a missing one", async () => {
+		const guessed = await call(bob.accessToken, "create_order", {
+			customerId: 777,
+			orderDate: "2026-12-20",
+			items: [{ productId: 1, quantity: 1 }],
+		});
+		const missing = await call(bob.accessToken, "create_order", {
+			customerId: 999999,
+			orderDate: "2026-12-20",
+			items: [{ productId: 1, quantity: 1 }],
+		});
+		expect(guessed.isError).toBe(true);
+		expect(text(guessed)).toBe(text(missing));
+		expect(text(guessed)).not.toContain("Alpha");
+	});
+
+	it("a cursor from one company is useless to another", async () => {
+		const first = await call(alice.accessToken, "list_orders", { limit: 1 });
+		// Only one line exists, so make a cursor-shaped string from a real one by paging a bigger set first.
+		await call(alice.accessToken, "create_order", {
+			customerId: 1,
+			orderDate: "2026-02-01",
+			items: [{ productId: 1, quantity: 2 }],
+		});
+		const page = await call(alice.accessToken, "list_orders", { limit: 1 });
+		const cursor = page.structuredContent!.nextCursor as string;
+		expect(cursor).toBeTruthy();
+		const stolen = await call(bob.accessToken, "list_orders", { limit: 1, cursor });
+		expect(stolen.isError).toBe(true);
+		expect(first.isError).not.toBe(true);
+	});
+
+	it("a query with its WHERE clause removed is still blocked by row-level security", async () => {
+		await withDb(async (db) => {
+			await db.query("BEGIN");
+			await db.query("SET LOCAL ROLE learn_mcp_step06_connector");
+			await db.query("SELECT set_config('app.tenant_id', $1, true)", [alice.orgId]);
+			const rows = await db.query("SELECT DISTINCT org_id FROM public.orders");
+			expect(rows.rows.map((r) => r.org_id)).toEqual([alice.orgId]);
+			const settings = await db.query("SELECT org_id FROM public.company_settings");
+			expect(settings.rows.every((r) => r.org_id === alice.orgId)).toBe(true);
+			await db.query("ROLLBACK");
+
+			await db.query("BEGIN");
+			await db.query("SET LOCAL ROLE learn_mcp_step06_connector");
+			const none = await db.query("SELECT * FROM public.orders");
+			expect(none.rows).toEqual([]);
+			await expect(
+				db.query(
+					`INSERT INTO public.company_settings (org_id, currency) VALUES ('${bob.orgId}', 'USD')`,
+				),
+			).rejects.toThrow();
+			await db.query("ROLLBACK");
+		});
+	});
+
+	it("an enterprise company whose database is not configured fails closed", async () => {
+		await env.AUTH_DB.prepare(
+			`UPDATE tenants SET db_binding = 'HYPERDRIVE_MISSING' WHERE org_id = ?`,
+		)
+			.bind(bob.orgId)
+			.run();
+		try {
+			const result = await call(bob.accessToken, "list_orders");
+			expect(result.isError).toBe(true);
+			expect(JSON.stringify(result)).not.toContain("Alpha");
+		} finally {
+			await env.AUTH_DB.prepare(
+				`UPDATE tenants SET db_binding = 'HYPERDRIVE_ENTERPRISE' WHERE org_id = ?`,
+			)
+				.bind(bob.orgId)
+				.run();
+		}
+	});
+});
+
+describe("settings and cache keys carry the company", () => {
+	it("settings are per company, and the cache key starts with the company", async () => {
+		const update = await call(alice.accessToken, "update_company_settings", {
+			currency: "USD",
+			fiscalYearStartMonth: 1,
+			salesThreshold: 5000,
+		});
+		expect(update.isError).not.toBe(true);
+		await call(alice.accessToken, "get_company_settings");
+
+		const mineKey = tenantKey({ orgId: alice.orgId }, "settings");
+		expect(mineKey.startsWith(`org:${alice.orgId}:`)).toBe(true);
+
+		const b = await call(bob.accessToken, "get_company_settings");
+		expect((b.structuredContent!.settings as { currency: string }).currency).toBe("PKR");
+
+		// B cannot guess a bare key, and nothing of A's is stored under B's key.
+		const kv = (env as unknown as { SETTINGS_KV: KVNamespace }).SETTINGS_KV;
+		expect(await kv.get("settings")).toBeNull();
+		expect(await kv.get(tenantKey({ orgId: bob.orgId }, "settings"))).not.toContain("USD");
+	});
+
+	it("updating settings clears the cache so the next read is fresh", async () => {
+		await call(alice.accessToken, "get_company_settings");
+		await call(alice.accessToken, "update_company_settings", {
+			currency: "AED",
+			fiscalYearStartMonth: 4,
+			salesThreshold: 1,
+		});
+		const kv = (env as unknown as { SETTINGS_KV: KVNamespace }).SETTINGS_KV;
+		expect(await kv.get(tenantKey({ orgId: alice.orgId }, "settings"))).toBeNull();
+		const fresh = await call(alice.accessToken, "get_company_settings");
+		expect((fresh.structuredContent!.settings as { currency: string }).currency).toBe("AED");
+	});
+
+	it("rejects bad settings", async () => {
+		const bad = await mcpRequest<ToolCallResult>(alice.accessToken, "tools/call", {
+			name: "update_company_settings",
+			arguments: { currency: "usd", fiscalYearStartMonth: 13, salesThreshold: -1 },
+		});
+		const result = bad.payload.result;
+		expect(bad.payload.error !== undefined || result?.isError === true).toBe(true);
+	});
+});
+
+describe("roles decide what a call may do", () => {
+	it("a member is refused admin tools with a 403-style error", async () => {
+		for (const [name, args] of [
+			["update_company_settings", { currency: "EUR", fiscalYearStartMonth: 1, salesThreshold: 0 }],
+			["invite_member", { email: "new@a.test", role: "member" }],
+			["remove_member", { email: "dave@a.test" }],
+		] as const) {
+			const result = await call(carol.accessToken, name, args);
+			expect(result.isError, name).toBe(true);
+			expect(text(result), name).toContain("403");
+		}
+		// ...but can still read settings and orders.
+		expect((await call(carol.accessToken, "get_company_settings")).isError).not.toBe(true);
+		expect((await call(carol.accessToken, "list_orders")).isError).not.toBe(true);
+	});
+
+	it("a demoted admin loses admin tools on the next call", async () => {
+		const before = await call(alice.accessToken, "update_company_settings", {
+			currency: "PKR",
+			fiscalYearStartMonth: 7,
+			salesThreshold: 0,
+		});
+		expect(before.isError).not.toBe(true);
+		await env.AUTH_DB.prepare(
+			`UPDATE member SET role = 'member' WHERE userId = ? AND organizationId = ?`,
+		)
+			.bind(alice.userId, alice.orgId)
+			.run();
+		try {
+			const after = await call(alice.accessToken, "update_company_settings", {
+				currency: "EUR",
+				fiscalYearStartMonth: 1,
+				salesThreshold: 0,
+			});
+			expect(after.isError).toBe(true);
+			expect(text(after)).toContain("403");
+		} finally {
+			await env.AUTH_DB.prepare(
+				`UPDATE member SET role = 'admin' WHERE userId = ? AND organizationId = ?`,
+			)
+				.bind(alice.userId, alice.orgId)
+				.run();
+		}
+	});
+});
+
+describe("a company's life: invite, accept, remove", () => {
+	it("an invitation only works for the signed-in user whose email matches", async () => {
+		const admin = (await resolveTenantContext(env.AUTH_DB, alice.userId, alice.orgId))!;
+		const invite = await inviteMember(env.AUTH_DB, admin, {
+			email: "Erin@A.test",
+			role: "member",
+		});
+		const erinUser = { id: "user_erin", email: "erin@a.test" };
+		await env.AUTH_DB.prepare(
+			`INSERT INTO "user" (id, name, email, emailVerified, createdAt, updatedAt) VALUES (?, 'Erin', ?, 0, ?, ?)`,
+		)
+			.bind(erinUser.id, erinUser.email, new Date().toISOString(), new Date().toISOString())
+			.run();
+
+		// A different signed-in user, and a guessed ID, both get the same refusal.
+		await expect(
+			acceptInvitation(env.AUTH_DB, { id: bob.userId, email: "bob@b.test" }, invite.invitationId),
+		).rejects.toThrow(/not found/i);
+		await expect(acceptInvitation(env.AUTH_DB, erinUser, "inv_guessed")).rejects.toThrow(
+			/not found/i,
+		);
+
+		const joined = await acceptInvitation(env.AUTH_DB, erinUser, invite.invitationId);
+		expect(joined.orgId).toBe(alice.orgId);
+		expect(await resolveTenantContext(env.AUTH_DB, erinUser.id, alice.orgId)).not.toBeNull();
+		// It cannot be used twice.
+		await expect(acceptInvitation(env.AUTH_DB, erinUser, invite.invitationId)).rejects.toThrow();
+	});
+
+	it("an expired invitation is refused", async () => {
+		const admin = (await resolveTenantContext(env.AUTH_DB, alice.userId, alice.orgId))!;
+		const invite = await inviteMember(env.AUTH_DB, admin, { email: "late@a.test", role: "member" });
+		await env.AUTH_DB.prepare(`UPDATE invitation SET expiresAt = ? WHERE id = ?`)
+			.bind(new Date(Date.now() - 1000).toISOString(), invite.invitationId)
+			.run();
+		await expect(
+			acceptInvitation(env.AUTH_DB, { id: "user_late", email: "late@a.test" }, invite.invitationId),
+		).rejects.toThrow(/not found/i);
+	});
+
+	it("a removed member loses access on their very next call", async () => {
+		expect((await call(dave.accessToken, "list_orders")).isError).not.toBe(true);
+		const daveEmail = (await env.AUTH_DB.prepare(`SELECT email FROM "user" WHERE id = ?`)
+			.bind(dave.userId)
+			.first<{ email: string }>())!.email;
+
+		const removed = await call(alice.accessToken, "remove_member", { email: daveEmail });
+		expect(removed.isError).not.toBe(true);
+
+		const after = await mcpRequest<ToolCallResult>(dave.accessToken, "tools/call", {
+			name: "list_orders",
+			arguments: {},
+		});
+		expect(after.response.status).toBe(403);
+	});
+
+	it("an admin cannot remove themselves or a person who is not in their company", async () => {
+		const self = await call(alice.accessToken, "remove_member", {
+			email: (await env.AUTH_DB.prepare(`SELECT email FROM "user" WHERE id = ?`)
+				.bind(alice.userId)
+				.first<{ email: string }>())!.email,
+		});
+		expect(self.isError).toBe(true);
+		const outsider = await call(alice.accessToken, "remove_member", { email: `bob-x@b.test` });
+		expect(outsider.isError).toBe(true);
+		// Bob is a real user in another company: removing him from A must look exactly like a missing person.
+		const bobEmail = (await env.AUTH_DB.prepare(`SELECT email FROM "user" WHERE id = ?`)
+			.bind(bob.userId)
+			.first<{ email: string }>())!.email;
+		const other = await call(alice.accessToken, "remove_member", { email: bobEmail });
+		expect(text(other)).toBe(text(outsider));
+		expect(await resolveTenantContext(env.AUTH_DB, bob.userId, bob.orgId)).not.toBeNull();
+	});
+});

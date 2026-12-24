@@ -1,0 +1,85 @@
+import { describe, expect, it } from "vite-plus/test";
+import companyToolsSource from "../../src/company-tools.ts?raw";
+import serverSource from "../../src/server.ts?raw";
+import { connectionStringFor } from "../../src/db.ts";
+import { createEnvelope, parseEnvelope, tenantKey, tenantObjectName } from "../../src/tenant.ts";
+
+const hyperdrive = (name: string) => ({ connectionString: `postgres://${name}` }) as Hyperdrive;
+
+describe("tenant-scoped helpers", () => {
+	it("starts every key and object name with the company", () => {
+		expect(tenantKey({ orgId: "org_a" }, "settings")).toBe("org:org_a:settings");
+		expect(tenantKey({ orgId: "org_a" }, "cache", "orders")).toBe("org:org_a:cache:orders");
+		expect(tenantObjectName({ orgId: "org_a" })).toBe("org:org_a");
+		expect(tenantKey({ orgId: "org_a" }, "settings")).not.toBe(
+			tenantKey({ orgId: "org_b" }, "settings"),
+		);
+	});
+
+	it("refuses keys that could escape the company prefix", () => {
+		expect(() => tenantKey({ orgId: "org_a:org_b" }, "settings")).toThrow();
+		expect(() => tenantKey({ orgId: "" }, "settings")).toThrow();
+		expect(() => tenantKey({ orgId: "org_a" })).toThrow();
+		expect(() => tenantKey({ orgId: "org_a" }, "x:org:org_b:settings")).toThrow();
+		expect(() => tenantObjectName({ orgId: "../org_b" })).toThrow();
+	});
+
+	it("builds and re-checks the tenant envelope", () => {
+		const envelope = createEnvelope({ orgId: "org_a", userId: "user_1" }, "req-1");
+		expect(envelope).toEqual({ orgId: "org_a", userId: "user_1", requestId: "req-1" });
+		expect(parseEnvelope(JSON.parse(JSON.stringify(envelope)))).toEqual(envelope);
+		expect(() => parseEnvelope(null)).toThrow();
+		expect(() => parseEnvelope({ orgId: "org_a", userId: "u" })).toThrow();
+		expect(() => parseEnvelope({ orgId: "org a", userId: "u", requestId: "r" })).toThrow();
+	});
+});
+
+describe("tenant router", () => {
+	const bindings = {
+		HYPERDRIVE: hyperdrive("shared"),
+		HYPERDRIVE_ENTERPRISE: hyperdrive("dedicated"),
+	};
+
+	it("sends shared companies to the shared database", () => {
+		expect(connectionStringFor({ tier: "shared", dbBinding: null }, bindings)).toBe(
+			"postgres://shared",
+		);
+	});
+
+	it("sends an enterprise company to its own database", () => {
+		expect(
+			connectionStringFor({ tier: "enterprise", dbBinding: "HYPERDRIVE_ENTERPRISE" }, bindings),
+		).toBe("postgres://dedicated");
+	});
+
+	it("fails closed instead of falling back to the shared database", () => {
+		expect(() => connectionStringFor({ tier: "enterprise", dbBinding: null }, bindings)).toThrow();
+		expect(() =>
+			connectionStringFor({ tier: "enterprise", dbBinding: "HYPERDRIVE_MISSING" }, bindings),
+		).toThrow();
+		// A binding name that is not a Hyperdrive config must never be looked up.
+		expect(() =>
+			connectionStringFor({ tier: "enterprise", dbBinding: "AUTH_DB" }, bindings),
+		).toThrow();
+	});
+});
+
+describe("tool source rules", () => {
+	it("no tool input names a company or a user", () => {
+		for (const source of [serverSource, companyToolsSource]) {
+			const inputs = [...source.matchAll(/inputSchema:\s*([\s\S]*?),\s*outputSchema/g)].map(
+				(m) => m[1]!,
+			);
+			expect(inputs.length).toBeGreaterThan(0);
+			for (const input of inputs) {
+				expect(input).not.toMatch(
+					/\b(org_?id|organization_?id|company_?id|user_?id|tenant_?id)\b/i,
+				);
+			}
+		}
+	});
+
+	it("no company tool talks to Neon outside forTenant", () => {
+		expect(companyToolsSource).not.toMatch(/\bquery\s*\(/);
+	});
+});
