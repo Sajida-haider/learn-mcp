@@ -1,0 +1,5 @@
+BETTER_AUTH_SECRET=put-a-long-random-value-here
+# Owner connection strings for migrations and tests. The Worker uses Hyperdrive, not DATABASE_URL.
+DATABASE_URL=postgresql://OWNER:PASSWORD@DEV_HOST/neondb?sslmode=require
+TEST_DATABASE_URL=postgresql://OWNER:PASSWORD@TEST_HOST/neondb?sslmode=require
+PROD_DATABASE_URL=postgresql://OWNER:PASSWORD@PROD_HOST/neondb?sslmode=require
